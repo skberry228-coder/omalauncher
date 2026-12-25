@@ -53,6 +53,17 @@ class Proot(
 
     @Volatile var stopped = false
 
+    /** True when su grants us uid 0. Checked once: restart the app after granting root. */
+    private val rooted: Boolean by lazy {
+        runCatching {
+            val p = ProcessBuilder(SU, "-c", "id -u").redirectErrorStream(true).start()
+            val out = p.inputStream.bufferedReader().readText().trim()
+            p.waitFor() == 0 && out == "0"
+        }.getOrDefault(false)
+    }
+
+    private val useChroot: Boolean get() = File(rootfs, "usr/bin/env").exists() && rooted
+
     private val fastLaneSource = File(nativeDir, "libfastpath.so")
     private val fastLane = File(rootfs, FAST_LANE.removePrefix("/"))
 
@@ -171,10 +182,88 @@ class Proot(
         listOf(Managed.asset(context, "bwrap-shim.sh", File(rootfs, "usr/local/bin/bwrap"), Policy.Owned, executable = true)) +
             if (fastLaneSource.isFile) listOf(Managed(fastLane, Policy.Owned) { fastLaneSource.readBytes() }) else emptyList()
 
+    private fun guestEnv(): List<String> =
+        listOf(
+            "HOME=$GUEST_HOME",
+            "USER=root",
+            "LANG=C.UTF-8",
+            "TZ=${java.util.TimeZone.getDefault().id}",
+            "TERM=xterm-256color",
+            "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/root/.local/bin:/root/.local/share/mise/shims",
+            // mise's default npm installer hardlinks packages out of its store in ~/.cache/mise; under proot
+            // (--link2symlink) those become symlinks into the store, and `mise cache clear` after installs and
+            // updates then breaks them (Grok: "no platform binary installed"). npm copies the files.
+            "MISE_NPM_PACKAGE_MANAGER=npm",
+            "DISABLE_AUTOUPDATER=1",
+            "OPENCODE_DISABLE_AUTOUPDATE=1",
+            "GROK_DISABLE_AUTOUPDATER=1",
+            "BROWSER=xdg-open",
+            "EDITOR=$EDIT_COMMAND",
+            "VISUAL=$EDIT_COMMAND",
+            "XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR",
+            "DBUS_SESSION_BUS_ADDRESS=${SessionBus.ADDRESS}",
+            "WAYLAND_DISPLAY=${waylandSocket.name}",
+            "XDG_SESSION_TYPE=wayland",
+            "GDK_BACKEND=wayland",
+            "QT_QPA_PLATFORM=wayland",
+            "MOZ_ENABLE_WAYLAND=1",
+            "SDL_VIDEODRIVER=wayland",
+        ) + graphicsEnv
+
+    private fun quote(s: String) = "'" + s.replace("'", "'\\''") + "'"
+
+    /**
+     * chroot in a private mount namespace, so the mounts disappear with the processes and never reach Android.
+     * Files that root creates in the home, /tmp and the runtime dir are handed back to the app afterwards.
+     */
+    private fun chrootCommand(
+        script: String,
+        keepChildren: Boolean,
+    ): List<String> {
+        val root = rootfs.canonicalPath
+        val uid = android.os.Process.myUid()
+        val mounts = StringBuilder()
+        for (dir in listOf("/dev", "/proc", "/sys")) mounts.append("\$BB mount -o rbind $dir ${quote(root + dir)}\n")
+        for ((guest, host) in binds) {
+            if (!host.isDirectory) continue
+            val target = quote(root + guest)
+            mounts.append("\$BB mkdir -p $target\n\$BB mount -o bind ${quote(host.path)} $target\n")
+        }
+        if (cjkFont.isFile) mounts.append("\$BB mount -o bind ${quote(cjkFont.path)} ${quote(root + GUEST_CJK_FONT)}\n")
+        // Hard links made under proot are symlinks holding host paths: make those paths resolve inside.
+        if (linkStore.isDirectory) {
+            val target = quote(root + linkStore.canonicalPath)
+            mounts.append("\$BB mkdir -p $target\n\$BB mount -o bind ${quote(linkStore.canonicalPath)} $target\n")
+        }
+        val env = guestEnv().joinToString(" ") { quote(it) }
+        val inGuest = quote("cd $GUEST_HOME\n$script")
+        val cleanup =
+            if (keepChildren) {
+                ""
+            } else {
+                "NS=\$(\$BB readlink /proc/\$\$/ns/mnt)\n" +
+                    "for p in /proc/[0-9]*; do [ \"\${p#/proc/}\" != \$\$ ] && [ \"\$(\$BB readlink \$p/ns/mnt)\" = \"\$NS\" ] && kill -9 \${p#/proc/}; done 2>/dev/null\n"
+            }
+        val inner =
+            "BB=\$1\nset -e\n" + mounts +
+                "set +e\n" +
+                "\$BB chroot ${quote(root)} /usr/bin/env -i $env /bin/sh -c $inGuest\n" +
+                "code=\$?\n" + cleanup +
+                "ctx=\$(/system/bin/ls -Zd ${quote(filesDir.path)} | \$BB awk '{print \$1}')\n" +
+                "\$BB find ${quote("$root$GUEST_HOME")} ${quote(tmpDir.path)} ${quote(runtimeDir.path)} -xdev -user 0 " +
+                "-exec /system/bin/chcon -h \"\$ctx\" {} + -exec \$BB chown -h $uid:$uid {} + 2>/dev/null\n" +
+                "exit \$code"
+        val outer =
+            "for BB in /data/adb/ksu/bin/busybox /data/adb/magisk/busybox /data/adb/ap/bin/busybox; do [ -x \$BB ] && break; done\n" +
+                "exec \$BB unshare -m \$BB sh -c ${quote(inner)} sh \$BB"
+        return listOf(SU, "-c", outer)
+    }
+
     private fun command(
         script: String,
         keepChildren: Boolean,
     ): List<String> {
+        if (useChroot) return chrootCommand(script, keepChildren)
         return listOf(File(nativeDir, "libproot.so").path) +
             (if (keepChildren) emptyList() else listOf("--kill-on-exit")) +
             listOf("--link2symlink", "-0", "-r", rootfs.path) +
@@ -186,34 +275,7 @@ class Proot(
                 "-b", "/sys/devices/system/cpu",
             ) + (if (cjkFont.isFile) listOf("-b", "${cjkFont.path}:$GUEST_CJK_FONT") else emptyList()) +
             binds.flatMap { (guest, host) -> listOf("-b", "${host.path}:$guest") } +
-            listOf(
-                "-w", GUEST_HOME,
-                "/usr/bin/env", "-i",
-                "HOME=$GUEST_HOME",
-                "USER=root",
-                "LANG=C.UTF-8",
-                "TZ=${java.util.TimeZone.getDefault().id}",
-                "TERM=xterm-256color",
-                "PATH=/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/root/.local/bin:/root/.local/share/mise/shims",
-                // mise's default npm installer hardlinks packages out of its store in ~/.cache/mise; under proot
-                // (--link2symlink) those become symlinks into the store, and `mise cache clear` after installs and
-                // updates then breaks them (Grok: "no platform binary installed"). npm copies the files.
-                "MISE_NPM_PACKAGE_MANAGER=npm",
-                "DISABLE_AUTOUPDATER=1",
-                "OPENCODE_DISABLE_AUTOUPDATE=1",
-                "GROK_DISABLE_AUTOUPDATER=1",
-                "BROWSER=xdg-open",
-                "EDITOR=$EDIT_COMMAND",
-                "VISUAL=$EDIT_COMMAND",
-                "XDG_RUNTIME_DIR=$GUEST_RUNTIME_DIR",
-                "DBUS_SESSION_BUS_ADDRESS=${SessionBus.ADDRESS}",
-                "WAYLAND_DISPLAY=${waylandSocket.name}",
-                "XDG_SESSION_TYPE=wayland",
-                "GDK_BACKEND=wayland",
-                "QT_QPA_PLATFORM=wayland",
-                "MOZ_ENABLE_WAYLAND=1",
-                "SDL_VIDEODRIVER=wayland",
-            ) + graphicsEnv +
+            listOf("-w", GUEST_HOME, "/usr/bin/env", "-i") + guestEnv() +
             // Only once the library is there: the dynamic linker complains on every start about one it can't find.
             (if (cpuPinning && fastLane.isFile) listOf("LD_PRELOAD=$FAST_LANE") else emptyList()) +
             listOf("/bin/sh", "-c", script)
@@ -225,8 +287,13 @@ class Proot(
      * (--kill-on-exit needs a clean exit); they run on untraced and spin, so
      * they go too, found by their executable, proot's loader. Our own
      * processes are the only ones whose /proc entries we can read.
+     * Chroot processes belong to root, so su has to find and kill them.
      */
     fun killAll() {
+        if (rooted && rootfs.isDirectory) {
+            val kill = "for p in /proc/[0-9]*; do [ \"\$(readlink \$p/root)\" = ${quote(rootfs.canonicalPath)} ] && kill -9 \${p#/proc/}; done"
+            runCatching { ProcessBuilder(SU, "-c", kill).start().waitFor() }
+        }
         val proot = File(nativeDir, "libproot.so").path
         val loader = File(nativeDir, "libproot-loader.so").path
         for (dir in File("/proc").listFiles().orEmpty()) {
@@ -262,6 +329,8 @@ class Proot(
                     put("PROOT_HOME_CPU", "off")
                     put("PROOT_FASTPATH", "off")
                 }
+                // su needs none of the above.
+                if (useChroot) clear()
             }
             redirectErrorStream(true)
         }
@@ -274,6 +343,8 @@ class Proot(
 
     companion object {
         private const val CPU_PINNING = "proot_cpu_pinning"
+
+        private const val SU = "/system/bin/su"
 
         const val GUEST_HOME = "/root"
 
